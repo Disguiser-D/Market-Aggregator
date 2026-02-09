@@ -1,0 +1,31 @@
+[project]
+name = "market-aggregator-backend"
+version = "0.1.0"
+description = "Market Aggregator backend service"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "aiohttp>=3.9.0",
+    "msgpack>=1.0.7",
+    "pandas>=2.2.0",
+    "pyyaml>=6.0.1",
+    "pyzmq>=26.0.0",
+    "websockets>=12.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.23.0",
+]
+
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["core", "channels", "config", "transport"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

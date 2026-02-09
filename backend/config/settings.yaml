@@ -1,0 +1,170 @@
+# ============================================================
+# Market Aggregator 配置文件
+# ============================================================
+
+exchanges:
+  eastmoney:
+    name: "EastMoney"
+    symbols:
+      - "000001"
+      - "601318"
+
+  tdx:
+    name: "TDX"
+    symbols:
+      - "000001"
+      - "600519"
+
+  binance:
+    name: "Binance"
+    symbols:
+      - "BTC-USDT"
+      - "ETH-USDT"
+      - "SOL-USDT"
+
+  okx:
+    name: "OKX"
+    symbols:
+      - "BTC-USDT"
+      - "ETH-USDT"
+
+  bitget:
+    name: "Bitget"
+    symbols:
+      - "BTC-USDT"
+
+  polymarket:
+    name: "Polymarket"
+    symbols:
+      - "eth-updown-15m-1770626700"
+
+channels:
+  eastmoney_realtime:
+    class: "channels.eastmoney_realtime.EastMoneyRealtimeChannel"
+    type: "realtime"
+    exchanges:
+      - eastmoney
+    config:
+      sse_url: "https://23.push2.eastmoney.com/api/qt/stock/sse"
+      reconnect_interval: 1
+      connect_timeout: 10
+      read_timeout: 40
+
+  binance_realtime:
+    class: "channels.binance_realtime.BinanceRealtimeChannel"
+    type: "realtime"
+    exchanges:
+      - binance
+    config:
+      ws_url: "wss://stream.binance.com:9443/ws"
+      reconnect_interval: 5
+      max_reconnect_interval: 60
+      heartbeat_interval: 20
+
+  binance_query:
+    class: "channels.binance_query.BinanceQueryChannel"
+    type: "query"
+    exchanges:
+      - binance
+    config:
+      base_url: "https://api.binance.com"
+      timeout: 10
+      max_retries: 3
+      retry_interval: 1
+      archive_enabled: true
+      archive_base_url: "https://data.binance.vision"
+      archive_cache_dir: ".cache/binance-archive"
+      archive_market: "spot"
+      archive_timeout: 20
+      archive_max_retries: 3
+      archive_retry_interval: 1
+      archive_lag_hours: 12
+      trade_source: "auto"
+
+  internal_collector:
+    class: "channels.internal_collector.InternalCollectorChannel"
+    type: "query"
+    exchanges:
+      - bitget
+    config:
+      base_url: "http://localhost:8080"
+      timeout: 10
+      max_retries: 3
+
+  market_rest:
+    class: "channels.market_rest.MarketRESTChannel"
+    type: "query"
+    exchanges:
+      - okx
+      - bitget
+    config:
+      api_key: "${MARKET_REST_API_KEY}"
+      rate_limit: 10
+      timeout: 15
+
+  tdx_query:
+    class: "channels.tdx_query.TDXQueryChannel"
+    type: "query"
+    exchanges:
+      - tdx
+    config:
+      base_url: "http://127.0.0.1:8080"
+      timeout: 10
+      max_retries: 3
+      retry_interval: 1
+
+  polymarket_query:
+    class: "channels.polymarket_query.PolymarketQueryChannel"
+    type: "query"
+    exchanges:
+      - polymarket
+    config:
+      timeout: 15
+      max_retries: 3
+      retry_interval: 1
+      trade_source: "auto"
+      auto_graph_lookback_days: 14
+      clob_base_url: "https://clob.polymarket.com"
+      clob_api_key: ""
+      clob_page_limit: 100
+      clob_max_pages: 5000
+      clob_sleep_seconds: 0.2
+      data_api_base_url: "https://data-api.polymarket.com"
+      data_api_page_limit: 500
+      data_api_max_pages: 1000
+      gamma_base_url: "https://gamma-api.polymarket.com"
+      graph_url: ""
+      graph_api_key: ""
+      graph_request_method: "post"
+      graph_entity: "transactions"
+      graph_market_field: "market"
+      graph_timestamp_field: "timestamp"
+      graph_size_field: "tradeAmount"
+      graph_price_field: "pricePerShare"
+      graph_outcome_field: "outcomeIndex"
+      graph_side_field: "side"
+      graph_page_size: 1000
+      graph_max_pages: 500
+
+zmq:
+  publisher:
+    bind_address: "tcp://*:5555"
+    hwm: 1000
+
+  query_server:
+    bind_address: "tcp://*:5556"
+    hwm: 100
+    timeout: 30
+
+engine:
+  cache:
+    enabled: true
+    max_items_per_symbol: 100
+    ttl: 300
+
+logging:
+  level: "INFO"
+  format: "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+  file: "logs/aggregator.log"
+  max_size: "50MB"
+  backup_count: 5
