@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from enum import Enum
-from typing import Awaitable, Callable
+from typing import Any, Awaitable, Callable
 
 from core.models import MarketData
 
@@ -72,6 +72,14 @@ class RealtimeChannel(BaseChannel):
     ) -> None:
         ...
 
+    def validate_subscription(
+        self,
+        exchange: str,
+        symbols: list[str],
+        data_types: list[str],
+    ) -> tuple[str, list[str], list[str]]:
+        return exchange, symbols, data_types
+
     async def run(self) -> None:
         return None
 
@@ -101,3 +109,14 @@ class QueryChannel(BaseChannel):
     ) -> MarketData:
         ...
 
+    def validate_query(
+        self,
+        exchange: str,
+        symbol: str,
+        data_type: str,
+        params: dict[str, Any] | None = None,
+    ) -> tuple[str, str, str, dict[str, Any]]:
+        normalized_params = params or {}
+        if not isinstance(normalized_params, dict):
+            raise ValueError("params must be a dict")
+        return exchange, symbol, data_type, normalized_params

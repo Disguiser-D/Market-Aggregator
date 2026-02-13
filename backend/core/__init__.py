@@ -17,6 +17,11 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "create_channel": ("core.channel_factory", "create_channel"),
     "load_channel_class": ("core.channel_factory", "load_channel_class"),
     "ChannelFactoryError": ("core.channel_factory", "ChannelFactoryError"),
+    "RequestValidator": ("core.request_validator", "RequestValidator"),
+    "RealtimeSubscriptionManager": (
+        "core.realtime_subscription_manager",
+        "RealtimeSubscriptionManager",
+    ),
 }
 
 __all__ = list(_EXPORTS.keys())

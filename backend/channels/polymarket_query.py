@@ -124,15 +124,14 @@ class PolymarketQueryChannel(QueryChannel):
         data_type: str,
         params: dict | None = None,
     ) -> MarketData:
-        self._ensure_exchange(exchange)
-
-        normalized_data_type = data_type.lower().strip()
-        if normalized_data_type not in self._SUPPORTED_DATA_TYPES:
-            raise ValueError(f"unsupported data_type for {self.channel_id}: {data_type}")
-
-        normalized_params = params or {}
-        if not isinstance(normalized_params, dict):
-            raise ValueError("params must be a dict")
+        normalized_exchange, normalized_symbol, normalized_data_type, normalized_params = (
+            self.validate_query(
+                exchange=exchange,
+                symbol=symbol,
+                data_type=data_type,
+                params=params,
+            )
+        )
 
         granularity = self._resolve_trade_granularity(normalized_params.get("granularity"))
         if granularity not in {None, "1s"}:
@@ -142,7 +141,7 @@ class PolymarketQueryChannel(QueryChannel):
         source = self._resolve_trade_source(normalized_params.get("source", self._default_source))
 
         start_ts_sec, end_ts_sec = self._resolve_time_range(normalized_params)
-        resolve_result = await self._resolve_topic_identifiers(symbol, normalized_params)
+        resolve_result = await self._resolve_topic_identifiers(normalized_symbol, normalized_params)
         token_id = resolve_result.get("token_id")
         market_address = resolve_result.get("market_address")
         slug = resolve_result.get("slug")
@@ -185,8 +184,55 @@ class PolymarketQueryChannel(QueryChannel):
             end_ts_sec=end_ts_sec,
             price_mode=price_mode,
         )
-        normalized_symbol = self._build_symbol(symbol, resolve_result)
-        return self._build_trade_data(exchange, normalized_symbol, rows)
+        resolved_symbol = self._build_symbol(normalized_symbol, resolve_result)
+        return self._build_trade_data(normalized_exchange, resolved_symbol, rows)
+
+    def validate_query(
+        self,
+        exchange: str,
+        symbol: str,
+        data_type: str,
+        params: dict[str, Any] | None = None,
+    ) -> tuple[str, str, str, dict[str, Any]]:
+        normalized_exchange = exchange.strip().lower()
+        self._ensure_exchange(normalized_exchange)
+
+        normalized_data_type = data_type.lower().strip()
+        if normalized_data_type not in self._SUPPORTED_DATA_TYPES:
+            raise ValueError(f"unsupported data_type for {self.channel_id}: {data_type}")
+
+        normalized_params = params or {}
+        if not isinstance(normalized_params, dict):
+            raise ValueError("params must be a dict")
+
+        normalized_symbol = symbol.strip()
+        if not normalized_symbol:
+            raise ValueError("symbol must not be empty")
+
+        granularity = self._resolve_trade_granularity(normalized_params.get("granularity"))
+        if granularity not in {None, "1s"}:
+            raise ValueError("polymarket trades only support granularity=1s")
+
+        self._resolve_trade_price_mode(normalized_params.get("price_mode"))
+        source = self._resolve_trade_source(normalized_params.get("source", self._default_source))
+        start_ts_sec, end_ts_sec = self._resolve_time_range(normalized_params)
+        if source == "clob":
+            token_id = self._normalize_token_id(normalized_params.get("token_id") or normalized_params.get("asset"))
+            if token_id is None and not normalized_symbol.isdigit():
+                raise ValueError("clob source requires token_id or numeric symbol")
+        if source == "graph":
+            market_address = self._normalize_market_address(
+                normalized_params.get("market_address")
+                or normalized_params.get("condition_id")
+                or normalized_params.get("market")
+                or normalized_symbol
+            )
+            if market_address is None:
+                raise ValueError("graph source requires market address (condition_id)")
+        if end_ts_sec <= start_ts_sec:
+            raise ValueError("end_time must be greater than start_time")
+
+        return normalized_exchange, normalized_symbol, normalized_data_type, normalized_params
 
     async def _ensure_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:

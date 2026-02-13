@@ -103,7 +103,7 @@ python examples/query_client.py \
   "meta": {
     "exchange": "binance",
     "symbol": "BTCUSDT",
-    "channel": "binance_q",
+    "channel": "binance_query",
     "query_time_ms": 123.45
   }
 }

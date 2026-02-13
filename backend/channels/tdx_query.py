@@ -97,7 +97,55 @@ class TDXQueryChannel(QueryChannel):
         data_type: str,
         params: dict | None = None,
     ) -> MarketData:
-        self._ensure_exchange(exchange)
+        normalized_exchange, normalized_symbol, normalized_data_type, normalized_params = (
+            self.validate_query(
+                exchange=exchange,
+                symbol=symbol,
+                data_type=data_type,
+                params=params,
+            )
+        )
+
+        if normalized_data_type == "ticker":
+            payload = await self._request_json("/api/quote", {"code": normalized_symbol})
+            quote = self._extract_quote(payload, normalized_symbol)
+            return self._build_ticker_data(normalized_exchange, normalized_symbol, quote)
+
+        if normalized_data_type == "orderbook":
+            payload = await self._request_json("/api/quote", {"code": normalized_symbol})
+            quote = self._extract_quote(payload, normalized_symbol)
+            return self._build_orderbook_data(
+                normalized_exchange,
+                normalized_symbol,
+                quote,
+                normalized_params,
+            )
+
+        if normalized_data_type == "ohlcv":
+            interval = self._resolve_interval(normalized_params)
+            tdx_type = self._INTERVAL_TO_TDX_TYPE[interval]
+            payload = await self._request_json(
+                "/api/kline",
+                {"code": normalized_symbol, "type": tdx_type},
+            )
+            latest = self._extract_latest_kline(payload)
+            return self._build_ohlcv_data(normalized_exchange, normalized_symbol, interval, latest)
+
+        payload = await self._request_json(
+            "/api/trade",
+            self._build_trade_params(normalized_symbol, normalized_params),
+        )
+        return self._build_trade_data(normalized_exchange, normalized_symbol, payload, normalized_params)
+
+    def validate_query(
+        self,
+        exchange: str,
+        symbol: str,
+        data_type: str,
+        params: dict[str, Any] | None = None,
+    ) -> tuple[str, str, str, dict[str, Any]]:
+        normalized_exchange = exchange.strip().lower()
+        self._ensure_exchange(normalized_exchange)
         normalized_symbol = self._normalize_symbol(symbol)
 
         normalized_data_type = data_type.lower().strip()
@@ -108,31 +156,14 @@ class TDXQueryChannel(QueryChannel):
         if not isinstance(normalized_params, dict):
             raise ValueError("params must be a dict")
 
-        if normalized_data_type == "ticker":
-            payload = await self._request_json("/api/quote", {"code": normalized_symbol})
-            quote = self._extract_quote(payload, normalized_symbol)
-            return self._build_ticker_data(exchange, normalized_symbol, quote)
-
         if normalized_data_type == "orderbook":
-            payload = await self._request_json("/api/quote", {"code": normalized_symbol})
-            quote = self._extract_quote(payload, normalized_symbol)
-            return self._build_orderbook_data(exchange, normalized_symbol, quote, normalized_params)
+            self._parse_positive_int(normalized_params.get("depth"), default=5)
+        elif normalized_data_type == "ohlcv":
+            self._resolve_interval(normalized_params)
+        elif normalized_data_type == "trades":
+            self._parse_positive_int(normalized_params.get("limit"), default=100)
 
-        if normalized_data_type == "ohlcv":
-            interval = self._resolve_interval(normalized_params)
-            tdx_type = self._INTERVAL_TO_TDX_TYPE[interval]
-            payload = await self._request_json(
-                "/api/kline",
-                {"code": normalized_symbol, "type": tdx_type},
-            )
-            latest = self._extract_latest_kline(payload)
-            return self._build_ohlcv_data(exchange, normalized_symbol, interval, latest)
-
-        payload = await self._request_json(
-            "/api/trade",
-            self._build_trade_params(normalized_symbol, normalized_params),
-        )
-        return self._build_trade_data(exchange, normalized_symbol, payload, normalized_params)
+        return normalized_exchange, normalized_symbol, normalized_data_type, normalized_params
 
     async def _ensure_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:

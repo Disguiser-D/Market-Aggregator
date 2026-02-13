@@ -70,6 +70,14 @@ class EastMoneyRealtimeChannel(RealtimeChannel):
             config.get("reconnect_interval", 1),
             default=1.0,
         )
+        self._max_reconnect_interval = self._parse_non_negative_float(
+            config.get("max_reconnect_interval", 60),
+            default=60.0,
+        )
+        self._max_reconnect_failures = self._parse_non_negative_int(
+            config.get("max_reconnect_failures", 0),
+            default=0,
+        )
         self._connect_timeout = self._parse_positive_float(
             config.get("connect_timeout", 10),
             default=10.0,
@@ -128,7 +136,7 @@ class EastMoneyRealtimeChannel(RealtimeChannel):
         symbols: list[str],
         data_types: list[str],
     ) -> None:
-        self._ensure_exchange(exchange)
+        exchange, symbols, data_types = self.validate_subscription(exchange, symbols, data_types)
         self._ensure_connected()
         if not self._supports_ticker(data_types):
             return
@@ -145,7 +153,7 @@ class EastMoneyRealtimeChannel(RealtimeChannel):
         symbols: list[str],
         data_types: list[str],
     ) -> None:
-        self._ensure_exchange(exchange)
+        exchange, symbols, data_types = self.validate_subscription(exchange, symbols, data_types)
         self._ensure_connected()
         if not self._supports_ticker(data_types):
             return
@@ -233,9 +241,14 @@ class EastMoneyRealtimeChannel(RealtimeChannel):
         await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _stream_symbol(self, target: SymbolTarget) -> None:
+        backoff = max(self._reconnect_interval, 0.0)
+        consecutive_failures = 0
+
         while not self._stop_event.is_set() and target.secid in self._subscriptions:
             try:
                 await self._consume_symbol_stream(target)
+                consecutive_failures = 0
+                backoff = max(self._reconnect_interval, 0.0)
                 if not self._stop_event.is_set() and target.secid in self._subscriptions:
                     self.status = ChannelStatus.RECONNECTING
             except asyncio.CancelledError:
@@ -247,13 +260,19 @@ class EastMoneyRealtimeChannel(RealtimeChannel):
                     target.secid,
                     exc,
                 )
+                consecutive_failures += 1
+                if self._max_reconnect_failures > 0 and consecutive_failures >= self._max_reconnect_failures:
+                    self.status = ChannelStatus.ERROR
+                    return
                 self.status = ChannelStatus.RECONNECTING
 
             if self._stop_event.is_set() or target.secid not in self._subscriptions:
                 break
 
-            if self._reconnect_interval > 0:
-                await asyncio.sleep(self._reconnect_interval)
+            if backoff > 0:
+                await asyncio.sleep(backoff)
+                if self._max_reconnect_interval > 0:
+                    backoff = min(backoff * 2, self._max_reconnect_interval)
 
     async def _consume_symbol_stream(self, target: SymbolTarget) -> None:
         session = self._ensure_session()
@@ -451,6 +470,38 @@ class EastMoneyRealtimeChannel(RealtimeChannel):
         if exchange.lower() not in self._supported_exchanges:
             raise ValueError(f"unsupported exchange for {self.channel_id}: {exchange}")
 
+    def validate_subscription(
+        self,
+        exchange: str,
+        symbols: list[str],
+        data_types: list[str],
+    ) -> tuple[str, list[str], list[str]]:
+        normalized_exchange = exchange.strip().lower()
+        self._ensure_exchange(normalized_exchange)
+
+        if not isinstance(symbols, list) or not symbols:
+            raise ValueError("symbols must be a non-empty list[str]")
+
+        normalized_symbols: list[str] = []
+        for symbol in symbols:
+            target = self._resolve_symbol_target(normalized_exchange, symbol)
+            normalized_symbols.append(target.symbol)
+
+        if not isinstance(data_types, list) or not data_types:
+            raise ValueError("data_types must be a non-empty list[str]")
+
+        normalized_data_types: list[str] = []
+        for data_type in data_types:
+            if not isinstance(data_type, str):
+                raise ValueError("data_types must be a non-empty list[str]")
+            normalized_type = data_type.strip().lower()
+            if not normalized_type:
+                raise ValueError("data_types must be a non-empty list[str]")
+            if normalized_type in self._SUPPORTED_DATA_TYPES:
+                normalized_data_types.append(normalized_type)
+
+        return normalized_exchange, sorted(set(normalized_symbols)), sorted(set(normalized_data_types))
+
     def _ensure_connected(self) -> None:
         if self._session is None or self._session.closed:
             raise RuntimeError("eastmoney session is not connected")
@@ -526,6 +577,13 @@ class EastMoneyRealtimeChannel(RealtimeChannel):
     def _parse_non_negative_float(self, value: Any, default: float) -> float:
         try:
             parsed = float(value)
+        except (TypeError, ValueError):
+            return default
+        return parsed if parsed >= 0 else default
+
+    def _parse_non_negative_int(self, value: Any, default: int) -> int:
+        try:
+            parsed = int(value)
         except (TypeError, ValueError):
             return default
         return parsed if parsed >= 0 else default

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 import msgpack
 import zmq
@@ -19,11 +21,13 @@ class ZMQQueryServer:
         self,
         config: dict,
         query_handler: Callable[[QueryRequest], Awaitable[QueryResponse]],
+        status_handler: Callable[[], dict[str, Any] | Awaitable[dict[str, Any]]] | None = None,
     ):
         self.bind_address = config["bind_address"]
         self.hwm = config.get("hwm", 100)
         self.timeout = config.get("timeout", 30)
         self._query_handler = query_handler
+        self._status_handler = status_handler
 
         self._ctx: zmq.asyncio.Context | None = None
         self._socket: zmq.asyncio.Socket | None = None
@@ -92,11 +96,23 @@ class ZMQQueryServer:
             if not isinstance(request_data, dict):
                 raise ValueError("request payload must be a dict")
 
-            request = QueryRequest.from_payload(request_data, request_id=request_id_text)
-            response = await asyncio.wait_for(
-                self._query_handler(request),
-                timeout=self.timeout,
-            )
+            action = request_data.get("action", "query")
+            if action == "status":
+                if self._status_handler is None:
+                    raise ValueError("status handler is not configured")
+
+                status_payload = self._status_handler()
+                if inspect.isawaitable(status_payload):
+                    status_payload = await asyncio.wait_for(status_payload, timeout=self.timeout)
+
+                response = QueryResponse.success(request_id_text, status_payload)
+            else:
+                request = QueryRequest.from_payload(request_data, request_id=request_id_text)
+                response = await asyncio.wait_for(
+                    self._query_handler(request),
+                    timeout=self.timeout,
+                )
+
             if not isinstance(response, QueryResponse):
                 raise TypeError("query handler must return QueryResponse")
             response_payload = msgpack.packb(response.to_dict(), use_bin_type=True)

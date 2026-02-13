@@ -157,3 +157,37 @@ async def test_run_without_subscriptions_waits_until_cancelled() -> None:
         await run_task
 
     await channel.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_stream_symbol_uses_exponential_backoff() -> None:
+    channel = EastMoneyRealtimeChannel(
+        channel_id="em_rt",
+        config={
+            "reconnect_interval": 1,
+            "max_reconnect_interval": 2,
+            "max_reconnect_failures": 3,
+        },
+    )
+    channel._subscriptions = {
+        "0.000001": channel._resolve_symbol_target("eastmoney", "000001"),
+    }
+    channel._stop_event = asyncio.Event()
+
+    async def always_fail(_target):
+        raise RuntimeError("boom")
+
+    sleep_calls: list[float] = []
+    original_sleep = asyncio.sleep
+
+    async def fake_sleep(seconds: float) -> None:
+        sleep_calls.append(seconds)
+        await original_sleep(0)
+
+    target = channel._subscriptions["0.000001"]
+    with patch.object(channel, "_consume_symbol_stream", side_effect=always_fail):
+        with patch("channels.eastmoney_realtime.asyncio.sleep", side_effect=fake_sleep):
+            await channel._stream_symbol(target)
+
+    assert sleep_calls == [1, 2]
+    assert channel.status == ChannelStatus.ERROR

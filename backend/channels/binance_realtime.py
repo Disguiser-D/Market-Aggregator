@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from collections.abc import Iterable
 from typing import Any
@@ -91,7 +92,7 @@ class BinanceRealtimeChannel(RealtimeChannel):
         symbols: list[str],
         data_types: list[str],
     ) -> None:
-        self._ensure_exchange(exchange)
+        exchange, symbols, data_types = self.validate_subscription(exchange, symbols, data_types)
         self._ensure_connected()
 
         if not self._supports_ticker(data_types):
@@ -118,7 +119,7 @@ class BinanceRealtimeChannel(RealtimeChannel):
         symbols: list[str],
         data_types: list[str],
     ) -> None:
-        self._ensure_exchange(exchange)
+        exchange, symbols, data_types = self.validate_subscription(exchange, symbols, data_types)
         self._ensure_connected()
 
         if not self._supports_ticker(data_types):
@@ -375,6 +376,47 @@ class BinanceRealtimeChannel(RealtimeChannel):
     def _ensure_exchange(self, exchange: str) -> None:
         if exchange.lower() != "binance":
             raise ValueError(f"unsupported exchange for {self.channel_id}: {exchange}")
+
+    def validate_subscription(
+        self,
+        exchange: str,
+        symbols: list[str],
+        data_types: list[str],
+    ) -> tuple[str, list[str], list[str]]:
+        normalized_exchange = exchange.strip().lower()
+        self._ensure_exchange(normalized_exchange)
+
+        if not isinstance(symbols, list) or not symbols:
+            raise ValueError("symbols must be a non-empty list[str]")
+
+        normalized_symbols: list[str] = []
+        for symbol in symbols:
+            if not isinstance(symbol, str):
+                raise ValueError("symbols must be a non-empty list[str]")
+
+            candidate = symbol.strip().upper()
+            if not candidate:
+                raise ValueError(f"invalid binance symbol: {symbol}")
+
+            exchange_symbol = re.sub(r"[^A-Z0-9]", "", candidate)
+            if not exchange_symbol:
+                raise ValueError(f"invalid binance symbol: {symbol}")
+            normalized_symbols.append(self._to_unified_symbol(exchange_symbol) or candidate)
+
+        if not isinstance(data_types, list) or not data_types:
+            raise ValueError("data_types must be a non-empty list[str]")
+
+        normalized_data_types = []
+        for data_type in data_types:
+            if not isinstance(data_type, str):
+                raise ValueError("data_types must be a non-empty list[str]")
+            normalized_type = data_type.strip().lower()
+            if not normalized_type:
+                raise ValueError("data_types must be a non-empty list[str]")
+            if normalized_type in self._SUPPORTED_DATA_TYPES:
+                normalized_data_types.append(normalized_type)
+
+        return normalized_exchange, sorted(set(normalized_symbols)), sorted(set(normalized_data_types))
 
     def _parse_heartbeat_interval(self, value: Any) -> float | None:
         if value in (None, 0):

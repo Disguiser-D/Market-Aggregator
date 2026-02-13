@@ -173,3 +173,110 @@ async def test_zmq_query_server_timeout() -> None:
         dealer.close(linger=0)
         ctx.term()
         await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_zmq_query_server_status_action() -> None:
+    address = _free_tcp_address()
+
+    async def handler(_request):
+        return QueryResponse.fail("unexpected", "query should not be called")
+
+    server = ZMQQueryServer(
+        {"bind_address": address, "hwm": 100, "timeout": 2},
+        query_handler=handler,
+        status_handler=lambda: {
+            "running": True,
+            "metrics": {"query_total": 1, "query_failed_total": 0},
+        },
+    )
+    await server.start()
+
+    ctx = zmq.asyncio.Context()
+    dealer = ctx.socket(zmq.DEALER)
+    dealer.connect(address)
+    try:
+        await asyncio.sleep(0.1)
+
+        request_id = b"req-status"
+        payload = msgpack.packb(
+            {
+                "action": "status",
+            },
+            use_bin_type=True,
+        )
+        await dealer.send_multipart([b"", request_id, payload])
+
+        empty, response_id, response_payload = await asyncio.wait_for(
+            dealer.recv_multipart(),
+            timeout=2,
+        )
+        response = msgpack.unpackb(response_payload, raw=False)
+
+        assert empty == b""
+        assert response_id == request_id
+        assert response["status"] == "ok"
+        assert response["request_id"] == "req-status"
+        assert response["data"]["running"] is True
+        assert response["data"]["metrics"]["query_total"] == 1
+    finally:
+        dealer.close(linger=0)
+        ctx.term()
+        await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_zmq_query_server_subscribe_action() -> None:
+    address = _free_tcp_address()
+
+    async def handler(request):
+        assert request.action == "subscribe"
+        assert request.exchange == "binance"
+        assert request.symbols == ["BTC-USDT"]
+        assert request.data_types == ["ticker"]
+        return QueryResponse.success(
+            request.request_id,
+            {"action": "subscribe", "active_subscriptions": 1},
+            meta={"channel": "rt"},
+        )
+
+    server = ZMQQueryServer(
+        {"bind_address": address, "hwm": 100, "timeout": 2},
+        query_handler=handler,
+    )
+    await server.start()
+
+    ctx = zmq.asyncio.Context()
+    dealer = ctx.socket(zmq.DEALER)
+    dealer.connect(address)
+    try:
+        await asyncio.sleep(0.1)
+
+        request_id = b"req-sub"
+        payload = msgpack.packb(
+            {
+                "action": "subscribe",
+                "exchange": "binance",
+                "symbols": ["BTC-USDT"],
+                "data_types": ["ticker"],
+            },
+            use_bin_type=True,
+        )
+        await dealer.send_multipart([b"", request_id, payload])
+
+        empty, response_id, response_payload = await asyncio.wait_for(
+            dealer.recv_multipart(),
+            timeout=2,
+        )
+        response = msgpack.unpackb(response_payload, raw=False)
+
+        assert empty == b""
+        assert response_id == request_id
+        assert response["status"] == "ok"
+        assert response["request_id"] == "req-sub"
+        assert response["data"]["action"] == "subscribe"
+        assert response["data"]["active_subscriptions"] == 1
+    finally:
+        dealer.close(linger=0)
+        ctx.term()
+        await server.stop()

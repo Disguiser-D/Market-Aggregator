@@ -1,24 +1,79 @@
 # Market Aggregator Backend
 
-Phase 1 implementation for the Market Aggregator core skeleton.
+基于 `asyncio + ZeroMQ` 的市场数据聚合后端。
 
-## Binance 秒级历史查询（归档优先）
+## 当前能力（代码主导）
 
-- `BinanceQueryChannel` 已支持 `trades + granularity=1s` 的归档优先查询。
-- 默认策略是 `source=auto`：优先读取 `data.binance.vision` 归档，缺失近端区间再走 Binance API 兜底。
-- 详细的请求参数模板与返回示例见：`backend/examples/binance_1s_archive_query.md`
+### 实时渠道
 
-## Polymarket 指定话题秒级历史查询（按日）
+- `BinanceRealtimeChannel`：`exchange=binance`，当前输出 `ticker`
+- `EastMoneyRealtimeChannel`：`exchange=eastmoney`，当前输出 `ticker`
 
-- 新增 `PolymarketQueryChannel`，当前支持 `data_type=trades`，并输出秒级聚合序列。
-- 支持两类历史通道：
-  - `source=clob`：从 CLOB `/trades` 倒序翻页回溯（适合近端数据，需 `token_id`；通常还需 `clob_api_key`）。
-  - `source=graph`：GraphQL 按时间区间筛选（适合久远历史，需 `graph_url` + `condition_id`）。
-  - `source=auto`：自动择优（优先 Graph 历史窗口，其次 CLOB，最后 Data API）。
-- 推荐请求参数：
-  - `date`（UTC，`YYYY-MM-DD`）或 `start_time/end_time`（Unix 时间戳，秒或毫秒均可）
-  - `topic`（slug）/ `token_id` / `condition_id`
-  - `outcome` 或 `outcome_index`（指定 YES/NO 等分支）
-  - `granularity=1s`，`price_mode=last|vwap`
+### 查询渠道
 
-可参考：`backend/examples/fetch_polymarket_topic_1s_daily.py`
+- `BinanceQueryChannel`：`ticker/orderbook/ohlcv/trades`
+  - `trades` 支持 `granularity=1s`
+  - `source=auto|archive|api`
+  - `price_mode=last|vwap`
+- `TDXQueryChannel`：`ticker/orderbook/ohlcv/trades`
+- `PolymarketQueryChannel`：仅 `trades`，秒级聚合输出
+  - `source=auto|clob|graph|data_api`
+
+## 文档与示例
+
+- 架构文档：`docs/architecture.md`
+- Binance 秒级归档优先说明：`backend/examples/binance_1s_archive_query.md`
+- 查询客户端：`backend/examples/query_client.py`
+- 订阅客户端：`backend/examples/subscriber.py`
+- Binance 秒级按日抓取：`backend/examples/fetch_binance_btc_1s_daily.py`
+- Polymarket 秒级按日抓取：`backend/examples/fetch_polymarket_topic_1s_daily.py`
+
+## 快速安装（backend 目录）
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e .[dev]
+```
+
+## 查询示例
+
+```bash
+python examples/query_client.py \
+  --exchange binance \
+  --symbol BTCUSDT \
+  --data-type trades \
+  --granularity 1s \
+  --source auto \
+  --market spot \
+  --price-mode last \
+  --start-time 1715300000000 \
+  --end-time 1715303600000
+```
+
+## 实时订阅模式
+
+- 按需订阅：服务启动后不会自动订阅任何实时标的。
+- 需要客户端发送 `action=subscribe` 才会开始拉取指定标的。
+- 支持 `action=unsubscribe` 取消订阅。
+
+示例请求体（msgpack 前的字典结构）：
+
+```python
+{
+  "action": "subscribe",
+  "exchange": "binance",
+  "symbol": "BTC-USDT",
+  "data_type": "ticker",
+  "client_id": "client-a"
+}
+```
+
+## 配置注意事项
+
+`config/settings.yaml` 中包含以下占位渠道：
+
+- `channels.internal_collector.InternalCollectorChannel`
+- `channels.market_rest.MarketRESTChannel`
+
+当前仓库未提供这两个模块文件。若直接加载完整配置，会在动态导入渠道时失败。请先移除或补齐对应实现。

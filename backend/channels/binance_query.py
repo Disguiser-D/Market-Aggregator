@@ -146,17 +146,16 @@ class BinanceQueryChannel(QueryChannel):
         data_type: str,
         params: dict | None = None,
     ) -> MarketData:
-        self._ensure_exchange(exchange)
+        normalized_exchange, normalized_symbol, normalized_data_type, normalized_params = (
+            self.validate_query(
+                exchange=exchange,
+                symbol=symbol,
+                data_type=data_type,
+                params=params,
+            )
+        )
 
-        normalized_data_type = data_type.lower().strip()
-        if normalized_data_type not in self._SUPPORTED_DATA_TYPES:
-            raise ValueError(f"unsupported data_type for {self.channel_id}: {data_type}")
-
-        normalized_params = params or {}
-        if not isinstance(normalized_params, dict):
-            raise ValueError("params must be a dict")
-
-        exchange_symbol = self._to_exchange_symbol(symbol)
+        exchange_symbol = normalized_symbol
         unified_symbol = self._to_unified_symbol(symbol, exchange_symbol)
 
         if normalized_data_type == "ticker":
@@ -164,7 +163,7 @@ class BinanceQueryChannel(QueryChannel):
                 "/api/v3/ticker/24hr",
                 {"symbol": exchange_symbol},
             )
-            return self._build_ticker_data(exchange, unified_symbol, payload)
+            return self._build_ticker_data(normalized_exchange, unified_symbol, payload)
 
         if normalized_data_type == "orderbook":
             depth = self._resolve_depth(normalized_params.get("depth"))
@@ -172,7 +171,7 @@ class BinanceQueryChannel(QueryChannel):
                 "/api/v3/depth",
                 {"symbol": exchange_symbol, "limit": depth},
             )
-            return self._build_orderbook_data(exchange, unified_symbol, payload)
+            return self._build_orderbook_data(normalized_exchange, unified_symbol, payload)
 
         if normalized_data_type == "ohlcv":
             interval = self._resolve_interval(normalized_params)
@@ -189,7 +188,7 @@ class BinanceQueryChannel(QueryChannel):
                 request_params["endTime"] = end_time
 
             payload = await self._request_json("/api/v3/klines", request_params)
-            return self._build_ohlcv_data(exchange, unified_symbol, interval, payload)
+            return self._build_ohlcv_data(normalized_exchange, unified_symbol, interval, payload)
 
         request_params = {
             "symbol": exchange_symbol,
@@ -215,7 +214,7 @@ class BinanceQueryChannel(QueryChannel):
             and end_time is not None
         ):
             return await self._query_trades_1s_archive_first(
-                exchange=exchange,
+                exchange=normalized_exchange,
                 unified_symbol=unified_symbol,
                 exchange_symbol=exchange_symbol,
                 price_mode=price_mode,
@@ -237,12 +236,63 @@ class BinanceQueryChannel(QueryChannel):
 
         payload = await self._request_json("/api/v3/aggTrades", request_params)
         return self._build_trade_data(
-            exchange,
+            normalized_exchange,
             unified_symbol,
             payload,
             granularity=granularity,
             price_mode=price_mode,
         )
+
+    def validate_query(
+        self,
+        exchange: str,
+        symbol: str,
+        data_type: str,
+        params: dict[str, Any] | None = None,
+    ) -> tuple[str, str, str, dict[str, Any]]:
+        normalized_exchange = exchange.strip().lower()
+        self._ensure_exchange(normalized_exchange)
+
+        normalized_data_type = data_type.lower().strip()
+        if normalized_data_type not in self._SUPPORTED_DATA_TYPES:
+            raise ValueError(f"unsupported data_type for {self.channel_id}: {data_type}")
+
+        normalized_params = params or {}
+        if not isinstance(normalized_params, dict):
+            raise ValueError("params must be a dict")
+
+        exchange_symbol = self._to_exchange_symbol(symbol)
+
+        if normalized_data_type == "orderbook":
+            self._resolve_depth(normalized_params.get("depth"))
+        elif normalized_data_type == "ohlcv":
+            self._resolve_interval(normalized_params)
+            self._parse_positive_int(normalized_params.get("limit"), default=1)
+            self._parse_optional_int(normalized_params.get("start_time"))
+            self._parse_optional_int(normalized_params.get("end_time"))
+        elif normalized_data_type == "trades":
+            self._parse_positive_int(normalized_params.get("limit"), default=100)
+            granularity = self._resolve_trade_granularity(normalized_params.get("granularity"))
+            source = self._resolve_trade_source(
+                normalized_params.get("source") or self._default_trade_source
+            )
+            self._resolve_archive_market(
+                normalized_params.get("market")
+                or normalized_params.get("archive_market")
+                or self._default_archive_market
+            )
+            self._resolve_trade_price_mode(normalized_params.get("price_mode"))
+            self._parse_optional_int(normalized_params.get("from_id"))
+            start_time = self._parse_optional_int(normalized_params.get("start_time"))
+            end_time = self._parse_optional_int(normalized_params.get("end_time"))
+            if source == "archive" and granularity == "1s" and (
+                start_time is None or end_time is None
+            ):
+                raise ValueError(
+                    "start_time and end_time are required for archive-only 1s trades query"
+                )
+
+        return normalized_exchange, exchange_symbol, normalized_data_type, normalized_params
 
     async def _query_trades_1s_archive_first(
         self,
