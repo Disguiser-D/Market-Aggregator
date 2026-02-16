@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -294,6 +294,8 @@ async def test_query_clob_requires_token_id() -> None:
             "clob_api_key": "demo-key",
         },
     )
+    fake_session = FakeSession([FakeResponse(200, [])])
+    channel._session = fake_session
 
     with pytest.raises(ValueError, match="requires token_id"):
         await channel.query(
@@ -305,6 +307,97 @@ async def test_query_clob_requires_token_id() -> None:
                 "source": "clob",
             },
         )
+
+    assert len(fake_session.calls) == 1
+    assert fake_session.calls[0][1].endswith("/markets")
+
+
+@pytest.mark.asyncio
+async def test_query_require_complete_without_subgraph_url_fails_early() -> None:
+    channel = PolymarketQueryChannel(
+        channel_id="pm_q",
+        config={
+            "exchanges": ["polymarket"],
+            "subgraph_url": "",
+        },
+    )
+
+    with pytest.raises(ValueError, match="requires subgraph_url"):
+        await channel.query(
+            exchange="polymarket",
+            symbol="111",
+            data_type="trades",
+            params={
+                "date": "2024-02-09",
+                "source": "data_api",
+                "require_complete": True,
+            },
+        )
+
+
+@pytest.mark.asyncio
+async def test_query_require_complete_forces_subgraph_source() -> None:
+    channel = PolymarketQueryChannel(
+        channel_id="pm_q",
+        config={
+            "exchanges": ["polymarket"],
+        },
+    )
+
+    subgraph_mock = AsyncMock(
+        return_value=[
+            {
+                "id": "s-1",
+                "timestamp_sec": 1707436801,
+                "price": 0.55,
+                "size": 2.0,
+                "side": "sell",
+                "asset": "111",
+                "condition_id": None,
+                "outcome_index": None,
+            }
+        ]
+    )
+    with patch.object(channel, "_query_subgraph_trades", subgraph_mock):
+        result = await channel.query(
+            exchange="polymarket",
+            symbol="111",
+            data_type="trades",
+            params={
+                "date": "2024-02-09",
+                "source": "data_api",
+                "require_complete": True,
+            },
+        )
+
+    assert isinstance(result, TradeData)
+    assert len(result.trades) == 1
+    subgraph_mock.assert_awaited_once()
+    assert subgraph_mock.await_args.kwargs["token_id"] == "111"
+
+
+@pytest.mark.asyncio
+async def test_query_require_complete_subgraph_incomplete_raises() -> None:
+    channel = PolymarketQueryChannel(
+        channel_id="pm_q",
+        config={
+            "exchanges": ["polymarket"],
+        },
+    )
+
+    subgraph_mock = AsyncMock(side_effect=RuntimeError("incomplete"))
+    with patch.object(channel, "_query_subgraph_trades", subgraph_mock):
+        with pytest.raises(RuntimeError, match="incomplete"):
+            await channel.query(
+                exchange="polymarket",
+                symbol="111",
+                data_type="trades",
+                params={
+                    "date": "2024-02-09",
+                    "source": "data_api",
+                    "require_complete": True,
+                },
+            )
 
 
 @pytest.mark.asyncio

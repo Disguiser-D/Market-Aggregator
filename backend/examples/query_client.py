@@ -62,6 +62,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--outcome", default=None, help="Polymarket outcome name or index")
     parser.add_argument("--outcome-index", type=int, default=None, help="Polymarket outcome index")
     parser.add_argument("--condition-id", default=None, help="Polymarket condition id (0x...) ")
+    parser.add_argument(
+        "--require-complete",
+        action="store_true",
+        help="Require complete range retrieval when supported",
+    )
     return parser.parse_args()
 
 
@@ -107,6 +112,8 @@ def build_params(args: argparse.Namespace) -> dict[str, Any] | None:
         params["outcome_index"] = args.outcome_index
     if args.condition_id is not None:
         params["condition_id"] = args.condition_id
+    if args.require_complete:
+        params["require_complete"] = True
 
     return params or None
 

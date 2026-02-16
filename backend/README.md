@@ -17,7 +17,7 @@
   - `price_mode=last|vwap`
 - `TDXQueryChannel`：`ticker/orderbook/ohlcv/trades`
 - `PolymarketQueryChannel`：仅 `trades`，秒级聚合输出
-  - `source=auto|clob|graph|data_api`
+  - `source=auto|subgraph|clob|graph|data_api`
 
 ## 文档与示例
 
@@ -25,8 +25,10 @@
 - Binance 秒级归档优先说明：`backend/examples/binance_1s_archive_query.md`
 - 查询客户端：`backend/examples/query_client.py`
 - 订阅客户端：`backend/examples/subscriber.py`
+- 最小查询服务启动脚本：`backend/examples/run_query_server_minimal.py`
 - Binance 秒级按日抓取：`backend/examples/fetch_binance_btc_1s_daily.py`
-- Polymarket 秒级按日抓取：`backend/examples/fetch_polymarket_topic_1s_daily.py`
+- Binance 秒级按时间段抓取：`backend/examples/fetch_binance_symbol_1s_range.py`
+- Polymarket 事件内全市场全结果秒级按时间段抓取（补齐空秒）：`backend/examples/fetch_polymarket_event_all_markets_1s_range.py`
 
 ## 快速安装（backend 目录）
 
@@ -39,6 +41,11 @@ pip install -e .[dev]
 ## 查询示例
 
 ```bash
+# 先启动仅含 Binance + Polymarket 查询通道的最小服务
+# 默认已配置可用 Subgraph，直接启动即可
+python examples/run_query_server_minimal.py
+
+# 新开一个终端执行查询
 python examples/query_client.py \
   --exchange binance \
   --symbol BTCUSDT \
@@ -49,6 +56,28 @@ python examples/query_client.py \
   --price-mode last \
   --start-time 1715300000000 \
   --end-time 1715303600000
+
+# Binance 指定时间段秒级 CSV 导出（需先启动 query server）
+python examples/fetch_binance_symbol_1s_range.py \
+  --symbol BTCUSDT \
+  --start-time 2026-02-12T00:00:00Z \
+  --end-time 2026-02-12T00:10:00Z \
+  --source auto
+
+# Polymarket 指定事件下全部市场全部 outcome 秒级 CSV 导出（空秒补齐）
+python examples/fetch_polymarket_event_all_markets_1s_range.py \
+  --event-slug microstrategy-sell-any-bitcoin-in-2025 \
+  --start-time 2025-12-30T00:00:00Z \
+  --end-time 2025-12-30T12:00:00Z \
+  --source subgraph
+
+# 允许非完整模式（不强制 require_complete）
+python examples/fetch_polymarket_event_all_markets_1s_range.py \
+  --event-id 16167 \
+  --start-time 2025-12-30T00:00:00Z \
+  --end-time 2025-12-30T12:00:00Z \
+  --source data_api \
+  --allow-incomplete
 ```
 
 ## 实时订阅模式

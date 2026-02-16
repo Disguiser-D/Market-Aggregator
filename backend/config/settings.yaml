@@ -112,6 +112,9 @@ channels:
       auto_graph_lookback_days: 14
       clob_base_url: "https://clob.polymarket.com"
       clob_api_key: ""
+      clob_private_key: "0x72205be00416ce4ddae8c2e52eb636d041585cf4f04cfe3255904c2de1c9a07d"
+      clob_chain_id: 137
+      clob_nonce: null
       clob_page_limit: 100
       clob_max_pages: 5000
       clob_sleep_seconds: 0.2
@@ -119,6 +122,11 @@ channels:
       data_api_page_limit: 500
       data_api_max_pages: 1000
       gamma_base_url: "https://gamma-api.polymarket.com"
+      subgraph_url: "https://api.goldsky.com/api/public/project_cl6mb8i9h0003e201j6li0diw/subgraphs/orderbook-subgraph/0.0.1/gn"
+      subgraph_page_size: 1000
+      subgraph_max_pages: 5000
+      subgraph_sleep_seconds: 0.1
+      subgraph_usdc_decimals: 1000000
       graph_url: ""
       graph_api_key: ""
       graph_request_method: "post"

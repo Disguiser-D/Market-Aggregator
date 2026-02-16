@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -16,6 +17,7 @@ class PolymarketQueryChannel(QueryChannel):
     DEFAULT_CLOB_BASE_URL = "https://clob.polymarket.com"
     DEFAULT_DATA_API_BASE_URL = "https://data-api.polymarket.com"
     DEFAULT_GAMMA_BASE_URL = "https://gamma-api.polymarket.com"
+    DEFAULT_SUBGRAPH_URL = "https://api.goldsky.com/api/public/project_cl6mb8i9h0003e201j6li0diw/subgraphs/orderbook-subgraph/0.0.1/gn"
     _SUPPORTED_DATA_TYPES = {"trades"}
     _TRADE_GRANULARITY_ALIASES = {
         "1s": "1s",
@@ -28,6 +30,7 @@ class PolymarketQueryChannel(QueryChannel):
         "auto": "auto",
         "clob": "clob",
         "graph": "graph",
+        "subgraph": "subgraph",
         "data_api": "data_api",
     }
     _TRADE_PRICE_MODES = {"last", "vwap"}
@@ -46,7 +49,49 @@ class PolymarketQueryChannel(QueryChannel):
         )
 
         self._clob_base_url = str(config.get("clob_base_url", self.DEFAULT_CLOB_BASE_URL)).rstrip("/")
-        self._clob_api_key = str(config.get("clob_api_key", "")).strip()
+        self._clob_api_key = self._read_config_text(
+            config,
+            config_keys=["clob_api_key"],
+            env_keys=["POLYMARKET_CLOB_API_KEY"],
+        )
+        self._clob_private_key = self._read_config_text(
+            config,
+            config_keys=["clob_private_key"],
+            env_keys=["POLYMARKET_PRIVATE_KEY", "PRIVATE_KEY"],
+        )
+        self._clob_chain_id = self._parse_positive_int(
+            self._read_config_value(
+                config,
+                config_keys=["clob_chain_id"],
+                env_keys=["POLYMARKET_CLOB_CHAIN_ID", "POLYMARKET_CHAIN_ID"],
+                default=137,
+            ),
+            default=137,
+        )
+        self._clob_nonce = self._parse_optional_int(
+            self._read_config_value(
+                config,
+                config_keys=["clob_nonce"],
+                env_keys=["POLYMARKET_CLOB_NONCE"],
+                default=None,
+            )
+        )
+        self._clob_signature_type = self._parse_optional_int(
+            self._read_config_value(
+                config,
+                config_keys=["clob_signature_type"],
+                env_keys=["POLYMARKET_CLOB_SIGNATURE_TYPE"],
+                default=None,
+            )
+        )
+        self._clob_funder = self._read_config_text(
+            config,
+            config_keys=["clob_funder"],
+            env_keys=["POLYMARKET_CLOB_FUNDER", "POLYMARKET_FUNDER_ADDRESS"],
+        )
+        self._clob_api_creds: Any | None = None
+        self._clob_l2_client: Any | None = None
+        self._clob_api_key_lock = asyncio.Lock()
         self._clob_page_limit = self._parse_positive_int(config.get("clob_page_limit", 100), default=100)
         self._clob_max_pages = self._parse_positive_int(config.get("clob_max_pages", 5000), default=5000)
         self._clob_sleep_seconds = self._parse_non_negative_float(
@@ -68,6 +113,18 @@ class PolymarketQueryChannel(QueryChannel):
         )
 
         self._gamma_base_url = str(config.get("gamma_base_url", self.DEFAULT_GAMMA_BASE_URL)).rstrip("/")
+
+        self._subgraph_url = str(config.get("subgraph_url", self.DEFAULT_SUBGRAPH_URL)).strip()
+        self._subgraph_page_size = self._parse_positive_int(config.get("subgraph_page_size", 1000), default=1000)
+        self._subgraph_max_pages = self._parse_positive_int(config.get("subgraph_max_pages", 5000), default=5000)
+        self._subgraph_sleep_seconds = self._parse_non_negative_float(
+            config.get("subgraph_sleep_seconds", 0.1),
+            default=0.1,
+        )
+        self._subgraph_usdc_decimals = self._parse_positive_int(
+            config.get("subgraph_usdc_decimals", 1_000_000),
+            default=1_000_000,
+        )
 
         self._graph_url = str(config.get("graph_url", "")).strip()
         self._graph_api_key = str(config.get("graph_api_key", "")).strip()
@@ -139,6 +196,7 @@ class PolymarketQueryChannel(QueryChannel):
 
         price_mode = self._resolve_trade_price_mode(normalized_params.get("price_mode"))
         source = self._resolve_trade_source(normalized_params.get("source", self._default_source))
+        require_complete = self._resolve_require_complete(normalized_params.get("require_complete"))
 
         start_ts_sec, end_ts_sec = self._resolve_time_range(normalized_params)
         resolve_result = await self._resolve_topic_identifiers(normalized_symbol, normalized_params)
@@ -149,18 +207,34 @@ class PolymarketQueryChannel(QueryChannel):
         if outcome_index is None:
             outcome_index = self._parse_optional_int(resolve_result.get("outcome_index"))
 
-        selected_source = self._choose_source(
-            source=source,
-            end_ts_sec=end_ts_sec,
-            token_id=token_id,
-            market_address=market_address,
-        )
+        if require_complete and not self._subgraph_url:
+            raise ValueError("require_complete=true requires subgraph_url in channel config")
+        if require_complete and not token_id:
+            raise ValueError("require_complete=true requires token_id (or topic+outcome resolvable to token)")
 
-        if selected_source == "clob":
+        if require_complete:
+            selected_source = "subgraph"
+        else:
+            selected_source = self._choose_source(
+                source=source,
+                end_ts_sec=end_ts_sec,
+                token_id=token_id,
+                market_address=market_address,
+            )
+
+        if selected_source == "subgraph":
+            events = await self._query_subgraph_trades(
+                token_id=token_id,
+                start_ts_sec=start_ts_sec,
+                end_ts_sec=end_ts_sec,
+                require_complete=require_complete,
+            )
+        elif selected_source == "clob":
             events = await self._query_clob_trades(
                 token_id=token_id,
                 start_ts_sec=start_ts_sec,
                 end_ts_sec=end_ts_sec,
+                require_complete=require_complete,
             )
         elif selected_source == "graph":
             events = await self._query_graph_trades(
@@ -215,12 +289,12 @@ class PolymarketQueryChannel(QueryChannel):
 
         self._resolve_trade_price_mode(normalized_params.get("price_mode"))
         source = self._resolve_trade_source(normalized_params.get("source", self._default_source))
+        require_complete = self._resolve_require_complete(normalized_params.get("require_complete"))
         start_ts_sec, end_ts_sec = self._resolve_time_range(normalized_params)
-        if source == "clob":
-            token_id = self._normalize_token_id(normalized_params.get("token_id") or normalized_params.get("asset"))
-            if token_id is None and not normalized_symbol.isdigit():
-                raise ValueError("clob source requires token_id or numeric symbol")
-        if source == "graph":
+        if require_complete and not self._subgraph_url:
+            raise ValueError("require_complete=true requires subgraph_url in channel config")
+
+        if source == "graph" and not require_complete:
             market_address = self._normalize_market_address(
                 normalized_params.get("market_address")
                 or normalized_params.get("condition_id")
@@ -317,12 +391,290 @@ class PolymarketQueryChannel(QueryChannel):
             raise RuntimeError("polymarket request failed")
         raise RuntimeError(str(last_error)) from last_error
 
+    async def _query_subgraph_trades(
+        self,
+        *,
+        token_id: str | None,
+        start_ts_sec: int,
+        end_ts_sec: int,
+        require_complete: bool = False,
+    ) -> list[dict[str, Any]]:
+        if not self._subgraph_url:
+            raise ValueError("subgraph source requires subgraph_url in channel config")
+        if not token_id:
+            raise ValueError("subgraph source requires token_id")
+
+        maker_events, maker_completed = await self._query_subgraph_order_filled_events(
+            token_id=token_id,
+            start_ts_sec=start_ts_sec,
+            end_ts_sec=end_ts_sec,
+            side_field="makerAssetId",
+        )
+        taker_events, taker_completed = await self._query_subgraph_order_filled_events(
+            token_id=token_id,
+            start_ts_sec=start_ts_sec,
+            end_ts_sec=end_ts_sec,
+            side_field="takerAssetId",
+        )
+
+        if require_complete and (not maker_completed or not taker_completed):
+            raise RuntimeError(
+                "subgraph query incomplete for requested range: "
+                f"token_id={token_id}, subgraph_max_pages={self._subgraph_max_pages}"
+            )
+
+        dedup: dict[str, dict[str, Any]] = {}
+        for raw in maker_events + taker_events:
+            if not isinstance(raw, dict):
+                continue
+            event_id = str(raw.get("id") or "").strip()
+            if not event_id:
+                continue
+            dedup[event_id] = raw
+
+        normalized: list[dict[str, Any]] = []
+        for raw in dedup.values():
+            event = self._normalize_subgraph_trade_event(raw, token_id=token_id)
+            if event is None:
+                continue
+            ts_sec = int(event["timestamp_sec"])
+            if ts_sec < start_ts_sec or ts_sec >= end_ts_sec:
+                continue
+            normalized.append(event)
+
+        normalized.sort(key=lambda item: (int(item["timestamp_sec"]), str(item.get("id") or "")))
+        return normalized
+
+    async def _query_subgraph_order_filled_events(
+        self,
+        *,
+        token_id: str,
+        start_ts_sec: int,
+        end_ts_sec: int,
+        side_field: str,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        if side_field not in {"makerAssetId", "takerAssetId"}:
+            raise ValueError(f"unsupported side_field: {side_field}")
+
+        query = self._build_subgraph_order_filled_query(side_field)
+        collected: list[dict[str, Any]] = []
+        completed = False
+
+        for page in range(self._subgraph_max_pages):
+            skip = page * self._subgraph_page_size
+            payload = await self._request_json_post(
+                self._subgraph_url,
+                {
+                    "query": query,
+                    "variables": {
+                        "first": self._subgraph_page_size,
+                        "skip": skip,
+                        "asset": token_id,
+                        "start": start_ts_sec,
+                        "end": end_ts_sec,
+                    },
+                },
+            )
+
+            if not isinstance(payload, dict):
+                raise RuntimeError("subgraph response must be a JSON object")
+
+            errors = payload.get("errors")
+            if isinstance(errors, list) and errors:
+                message = self._extract_graph_error(errors)
+                raise RuntimeError(f"subgraph query failed: {message}")
+
+            data = payload.get("data")
+            if not isinstance(data, dict):
+                raise RuntimeError("subgraph response.data is invalid")
+
+            batch = data.get("orderFilledEvents")
+            if not isinstance(batch, list):
+                raise RuntimeError("subgraph response missing entity: orderFilledEvents")
+
+            for item in batch:
+                if isinstance(item, dict):
+                    collected.append(item)
+
+            if len(batch) < self._subgraph_page_size:
+                completed = True
+                break
+
+            if self._subgraph_sleep_seconds > 0:
+                await asyncio.sleep(self._subgraph_sleep_seconds)
+
+        return collected, completed
+
+    def _build_subgraph_order_filled_query(self, side_field: str) -> str:
+        return (
+            "query FetchOrderFilledEvents($first:Int!, $skip:Int!, $asset:String!, $start:BigInt!, $end:BigInt!) { "
+            "orderFilledEvents("
+            "first:$first, "
+            "skip:$skip, "
+            "orderBy:timestamp, "
+            "orderDirection:asc, "
+            f"where:{{{side_field}:$asset, timestamp_gte:$start, timestamp_lt:$end}}"
+            ") { "
+            "id "
+            "timestamp "
+            "makerAssetId "
+            "takerAssetId "
+            "makerAmountFilled "
+            "takerAmountFilled "
+            "transactionHash "
+            "} "
+            "}"
+        )
+
+    def _normalize_subgraph_trade_event(self, raw: dict[str, Any], *, token_id: str) -> dict[str, Any] | None:
+        maker_asset = str(raw.get("makerAssetId") or "").strip()
+        taker_asset = str(raw.get("takerAssetId") or "").strip()
+
+        maker_amount = self._to_float(raw.get("makerAmountFilled"))
+        taker_amount = self._to_float(raw.get("takerAmountFilled"))
+        ts_sec = self._normalize_optional_unix_seconds(raw.get("timestamp"))
+        if maker_amount is None or taker_amount is None or ts_sec is None:
+            return None
+
+        decimals = float(max(self._subgraph_usdc_decimals, 1))
+        token_qty = 0.0
+        usdc_qty = 0.0
+        side = "buy"
+
+        if maker_asset == token_id and taker_asset == "0":
+            token_qty = maker_amount / decimals
+            usdc_qty = taker_amount / decimals
+            side = "sell"
+        elif taker_asset == token_id and maker_asset == "0":
+            token_qty = taker_amount / decimals
+            usdc_qty = maker_amount / decimals
+            side = "buy"
+        else:
+            return None
+
+        if token_qty <= 0 or usdc_qty <= 0:
+            return None
+
+        return {
+            "id": str(raw.get("id") or "").strip() or None,
+            "timestamp_sec": ts_sec,
+            "price": usdc_qty / token_qty,
+            "size": token_qty,
+            "side": side,
+            "outcome_index": None,
+            "condition_id": None,
+            "asset": token_id,
+        }
+
     async def _query_clob_trades(
         self,
         *,
         token_id: str | None,
         start_ts_sec: int,
         end_ts_sec: int,
+        require_complete: bool = False,
+    ) -> list[dict[str, Any]]:
+        if self._clob_private_key:
+            return await self._query_clob_trades_l2_signed(
+                token_id=token_id,
+                start_ts_sec=start_ts_sec,
+                end_ts_sec=end_ts_sec,
+                require_complete=require_complete,
+            )
+        return await self._query_clob_trades_api_key_fallback(
+            token_id=token_id,
+            start_ts_sec=start_ts_sec,
+            end_ts_sec=end_ts_sec,
+            require_complete=require_complete,
+        )
+
+    async def _query_clob_trades_l2_signed(
+        self,
+        *,
+        token_id: str | None,
+        start_ts_sec: int,
+        end_ts_sec: int,
+        require_complete: bool,
+    ) -> list[dict[str, Any]]:
+        if not token_id:
+            raise ValueError("clob source requires token_id")
+
+        from py_clob_client.constants import END_CURSOR
+
+        await self._ensure_clob_api_key()
+        cursor = "MA=="
+        collected: list[dict[str, Any]] = []
+        seen_trade_ids: set[str] = set()
+        seen_request_cursors: set[str] = set()
+        stop_reason = "max_pages"
+
+        for _ in range(self._clob_max_pages):
+            request_cursor = cursor or "MA=="
+            if request_cursor in seen_request_cursors:
+                stop_reason = "cursor_loop"
+                break
+            seen_request_cursors.add(request_cursor)
+
+            payload = await asyncio.to_thread(
+                self._fetch_clob_trades_page_signed,
+                token_id,
+                start_ts_sec,
+                end_ts_sec,
+                request_cursor,
+            )
+
+            trades, next_cursor = self._extract_clob_batch(payload)
+            if not trades:
+                stop_reason = "empty_page"
+                break
+
+            for raw in trades:
+                event = self._normalize_trade_event(raw, source="clob")
+                if event is None:
+                    continue
+
+                trade_id = event.get("id")
+                if isinstance(trade_id, str) and trade_id:
+                    if trade_id in seen_trade_ids:
+                        continue
+                    seen_trade_ids.add(trade_id)
+
+                ts_sec = int(event["timestamp_sec"])
+                if ts_sec < start_ts_sec:
+                    continue
+                if ts_sec >= end_ts_sec:
+                    continue
+                if event.get("asset") and str(event.get("asset")) != token_id:
+                    continue
+                collected.append(event)
+
+            if not next_cursor:
+                stop_reason = "no_cursor"
+                break
+            next_cursor_text = str(next_cursor).strip()
+            if not next_cursor_text or next_cursor_text == END_CURSOR:
+                stop_reason = "end_cursor"
+                break
+            cursor = next_cursor_text
+
+            if self._clob_sleep_seconds > 0:
+                await asyncio.sleep(self._clob_sleep_seconds)
+
+        if require_complete and stop_reason in {"max_pages", "cursor_loop"}:
+            raise RuntimeError(
+                "clob query incomplete for requested range: "
+                f"reason={stop_reason}, token_id={token_id}, clob_max_pages={self._clob_max_pages}"
+            )
+
+        return collected
+
+    async def _query_clob_trades_api_key_fallback(
+        self,
+        *,
+        token_id: str | None,
+        start_ts_sec: int,
+        end_ts_sec: int,
+        require_complete: bool,
     ) -> list[dict[str, Any]]:
         if not token_id:
             raise ValueError("clob source requires token_id")
@@ -330,13 +682,23 @@ class PolymarketQueryChannel(QueryChannel):
         url = f"{self._clob_base_url}/trades"
         cursor: str | None = None
         collected: list[dict[str, Any]] = []
+        seen_trade_ids: set[str] = set()
+        seen_request_cursors: set[str] = set()
+        stop_reason = "max_pages"
 
         headers: dict[str, str] = {}
-        if self._clob_api_key:
-            headers["Authorization"] = f"Bearer {self._clob_api_key}"
-            headers["X-Api-Key"] = self._clob_api_key
+        clob_api_key = await self._ensure_clob_api_key()
+        if clob_api_key:
+            headers["Authorization"] = f"Bearer {clob_api_key}"
+            headers["X-Api-Key"] = clob_api_key
 
         for _ in range(self._clob_max_pages):
+            request_cursor = cursor or "__first__"
+            if request_cursor in seen_request_cursors:
+                stop_reason = "cursor_loop"
+                break
+            seen_request_cursors.add(request_cursor)
+
             params: dict[str, Any] = {
                 "market": token_id,
                 "limit": self._clob_page_limit,
@@ -347,6 +709,7 @@ class PolymarketQueryChannel(QueryChannel):
             payload = await self._request_json_get(url, params, headers=headers or None)
             trades, next_cursor = self._extract_clob_batch(payload)
             if not trades:
+                stop_reason = "empty_page"
                 break
 
             min_ts = None
@@ -354,6 +717,13 @@ class PolymarketQueryChannel(QueryChannel):
                 event = self._normalize_trade_event(raw, source="clob")
                 if event is None:
                     continue
+
+                trade_id = event.get("id")
+                if isinstance(trade_id, str) and trade_id:
+                    if trade_id in seen_trade_ids:
+                        continue
+                    seen_trade_ids.add(trade_id)
+
                 ts_sec = int(event["timestamp_sec"])
                 if min_ts is None or ts_sec < min_ts:
                     min_ts = ts_sec
@@ -366,16 +736,116 @@ class PolymarketQueryChannel(QueryChannel):
                 collected.append(event)
 
             if min_ts is not None and min_ts < start_ts_sec:
+                stop_reason = "reached_start"
                 break
 
             cursor = next_cursor or self._extract_cursor_from_trade_list(trades)
             if not cursor:
+                stop_reason = "no_cursor"
                 break
 
             if self._clob_sleep_seconds > 0:
                 await asyncio.sleep(self._clob_sleep_seconds)
 
+        if require_complete and stop_reason in {"max_pages", "cursor_loop"}:
+            raise RuntimeError(
+                "clob query incomplete for requested range: "
+                f"reason={stop_reason}, token_id={token_id}, clob_max_pages={self._clob_max_pages}"
+            )
+
         return collected
+
+    def _fetch_clob_trades_page_signed(
+        self,
+        token_id: str,
+        start_ts_sec: int,
+        end_ts_sec: int,
+        cursor: str,
+    ) -> Any:
+        from py_clob_client.clob_types import RequestArgs, TradeParams
+        from py_clob_client.endpoints import TRADES
+        from py_clob_client.headers.headers import create_level_2_headers
+        from py_clob_client.http_helpers.helpers import add_query_trade_params, get
+
+        clob_client = self._get_or_create_clob_l2_client()
+        params = TradeParams(asset_id=token_id, after=start_ts_sec, before=end_ts_sec)
+        request_args = RequestArgs(method="GET", request_path=TRADES)
+        headers = create_level_2_headers(clob_client.signer, clob_client.creds, request_args)
+        url = add_query_trade_params(f"{self._clob_base_url}{TRADES}", params=params, next_cursor=cursor)
+        return get(url, headers=headers)
+
+    def _get_or_create_clob_l2_client(self) -> Any:
+        if self._clob_l2_client is not None:
+            return self._clob_l2_client
+        if not self._clob_private_key:
+            raise RuntimeError("clob_private_key is required for signed CLOB queries")
+        if self._clob_api_creds is None:
+            raise RuntimeError("clob api creds are not initialized")
+
+        from py_clob_client.client import ClobClient
+
+        self._clob_l2_client = ClobClient(
+            host=self._clob_base_url,
+            chain_id=self._clob_chain_id,
+            key=self._clob_private_key,
+            creds=self._clob_api_creds,
+        )
+        return self._clob_l2_client
+
+    def _has_clob_auth_capability(self) -> bool:
+        return bool(self._clob_api_key or self._clob_private_key)
+
+    async def _ensure_clob_api_key(self) -> str:
+        if self._clob_api_key and (self._clob_private_key or self._clob_api_creds is not None):
+            return self._clob_api_key
+        if not self._clob_private_key:
+            return self._clob_api_key
+
+        async with self._clob_api_key_lock:
+            if self._clob_api_key and self._clob_api_creds is not None:
+                return self._clob_api_key
+
+            creds = await self._derive_clob_api_creds_from_private_key()
+            api_key = str(getattr(creds, "api_key", "")).strip()
+            if not api_key:
+                raise RuntimeError("derived clob api key is empty")
+
+            self._clob_api_creds = creds
+            self._clob_api_key = api_key
+            self._clob_l2_client = None
+            return self._clob_api_key
+
+    async def _derive_clob_api_creds_from_private_key(self) -> Any:
+        if not self._clob_private_key:
+            raise RuntimeError("clob_private_key is empty")
+
+        try:
+            from py_clob_client.client import ClobClient
+        except ImportError as exc:
+            raise RuntimeError(
+                "py-clob-client is required to derive CLOB API creds from private key"
+            ) from exc
+
+        def derive() -> Any:
+            client = ClobClient(
+                host=self._clob_base_url,
+                chain_id=self._clob_chain_id,
+                key=self._clob_private_key,
+                signature_type=self._clob_signature_type,
+                funder=self._clob_funder or None,
+            )
+            return client.create_or_derive_api_creds(self._clob_nonce)
+
+        try:
+            return await asyncio.to_thread(derive)
+        except Exception as exc:
+            raise RuntimeError(f"failed to derive clob api creds from private key: {exc}") from exc
+
+    async def _derive_clob_api_key_from_private_key(self) -> str:
+        creds = await self._derive_clob_api_creds_from_private_key()
+        self._clob_api_creds = creds
+        api_key = getattr(creds, "api_key", "")
+        return str(api_key).strip()
 
     async def _query_graph_trades(
         self,
@@ -669,9 +1139,6 @@ class PolymarketQueryChannel(QueryChannel):
 
         if self._graph_url and market_address and end_ts_sec <= now_sec - lookback_sec:
             return "graph"
-
-        if token_id and self._clob_api_key:
-            return "clob"
 
         if self._graph_url and market_address:
             return "graph"
@@ -974,6 +1441,23 @@ class PolymarketQueryChannel(QueryChannel):
             raise ValueError(f"unsupported trades price_mode: {value}")
         return mode
 
+    def _resolve_require_complete(self, value: Any) -> bool:
+        if value is None:
+            return False
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)) and value in {0, 1}:
+            return bool(value)
+        if not isinstance(value, str):
+            raise ValueError("require_complete must be a boolean")
+
+        key = value.strip().lower()
+        if key in {"", "0", "false", "no", "n", "off"}:
+            return False
+        if key in {"1", "true", "yes", "y", "on"}:
+            return True
+        raise ValueError("require_complete must be a boolean")
+
     def _resolve_request_method(self, value: Any) -> str:
         if value is None:
             return "post"
@@ -1017,6 +1501,47 @@ class PolymarketQueryChannel(QueryChannel):
         if not slug:
             return None
         return slug
+
+    def _read_config_value(
+        self,
+        config: dict[str, Any],
+        *,
+        config_keys: list[str],
+        env_keys: list[str],
+        default: Any = None,
+    ) -> Any:
+        for config_key in config_keys:
+            value = config.get(config_key)
+            if value is None:
+                continue
+            if isinstance(value, str) and not value.strip():
+                continue
+            return value
+
+        for env_key in env_keys:
+            value = os.environ.get(env_key)
+            if value is None:
+                continue
+            text = str(value).strip()
+            if text:
+                return text
+
+        return default
+
+    def _read_config_text(
+        self,
+        config: dict[str, Any],
+        *,
+        config_keys: list[str],
+        env_keys: list[str],
+    ) -> str:
+        value = self._read_config_value(
+            config,
+            config_keys=config_keys,
+            env_keys=env_keys,
+            default="",
+        )
+        return str(value).strip() if value is not None else ""
 
     def _to_float(self, value: Any, default: float | None = None) -> float | None:
         try:

@@ -64,3 +64,6 @@ Thumbs.db
 .cache/
 backend/examples/*.csv
 .claude/
+
+*.csv
+tmp/*
